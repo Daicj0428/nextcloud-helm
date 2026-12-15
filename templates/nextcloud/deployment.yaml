@@ -1,0 +1,195 @@
+{{- $name := include "nextcloud.fullname" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: nextcloud
+spec:
+  replicas: {{ .Values.nextcloud.replicaCount }}
+  strategy:
+    type: {{ .Values.nextcloud.updateStrategy.type }}
+    {{- if eq .Values.nextcloud.updateStrategy.type "RollingUpdate" }}
+    rollingUpdate:
+      maxSurge: {{ .Values.nextcloud.updateStrategy.rollingUpdate.maxSurge }}
+      maxUnavailable: {{ .Values.nextcloud.updateStrategy.rollingUpdate.maxUnavailable }}
+    {{- end }}
+  selector:
+    matchLabels:
+      {{- include "nextcloud.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: nextcloud
+  template:
+    metadata:
+      labels:
+        {{- include "nextcloud.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: nextcloud
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      initContainers:
+        # subPath 目录由 kubelet 以 root 创建，Apache/PHP 以 www-data 运行会写不进 data/；
+        # 首次安装失败还会留下 0 字节 config.php 让入口脚本误以为已安装，这里一并处理。
+        - name: fix-pvc-permissions
+          image: {{ include "nextcloud.image" .Values.nextcloud.image }}
+          imagePullPolicy: {{ .Values.nextcloud.image.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              chown www-data:www-data /mnt /mnt/html /mnt/data /mnt/config 2>/dev/null || true
+              chown -R www-data:www-data /mnt/config 2>/dev/null || true
+              if [ -f /mnt/config/config.php ] && [ ! -s /mnt/config/config.php ]; then
+                rm -f /mnt/config/config.php /mnt/html/version.php
+                echo "removed empty config.php and version.php; entrypoint will re-init and install"
+              fi
+          volumeMounts:
+            # 用与主容器相同的 subPath 挂载，让 kubelet 在 initContainer 启动前就创建好
+            # html/data/config 子目录，下面的 chown 才能生效
+            - name: nextcloud-data
+              mountPath: /mnt/html
+              subPath: html
+            - name: nextcloud-data
+              mountPath: /mnt/data
+              subPath: data
+            - name: nextcloud-data
+              mountPath: /mnt/config
+              subPath: config
+      {{- if .Values.nextcloud.autoInstall.enabled }}
+        # 等 MySQL 可连接，避免首次启动时自动安装因数据库未就绪而反复重启
+        - name: wait-for-mysql
+          image: {{ include "nextcloud.image" .Values.tests.image }}
+          imagePullPolicy: {{ .Values.tests.image.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              until nc -z -w 2 {{ include "nextcloud.mysql.masterService" . }} 3306; do
+                echo "waiting for MySQL ..."
+                sleep 3
+              done
+              echo "MySQL is ready"
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: nextcloud
+          image: {{ include "nextcloud.image" .Values.nextcloud.image }}
+          imagePullPolicy: {{ .Values.nextcloud.image.pullPolicy }}
+          env:
+            - name: TZ
+              value: {{ .Values.nextcloud.timezone | quote }}
+            {{- if .Values.nextcloud.autoInstall.enabled }}
+            # 自动安装：容器首次启动即用 MySQL 完成安装，Helm 装完就是可用实例
+            - name: NEXTCLOUD_ADMIN_USER
+              value: {{ .Values.nextcloud.autoInstall.adminUser | quote }}
+            - name: NEXTCLOUD_ADMIN_PASSWORD
+              value: {{ .Values.nextcloud.autoInstall.adminPassword | quote }}
+            - name: MYSQL_HOST
+              value: {{ include "nextcloud.mysql.masterService" . | quote }}
+            - name: MYSQL_DATABASE
+              value: {{ .Values.mysql.auth.database | quote }}
+            - name: MYSQL_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "nextcloud.mysql.secretName" . }}
+                  key: {{ .Values.mysql.auth.secretKeys.username }}
+            - name: MYSQL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "nextcloud.mysql.secretName" . }}
+                  key: {{ .Values.mysql.auth.secretKeys.password }}
+            - name: NEXTCLOUD_TRUSTED_DOMAINS
+              value: {{ join " " .Values.nextcloud.autoInstall.trustedDomains | quote }}
+            {{- else }}
+            # 手工模式：跳过自动安装，首次访问走 Web 安装向导
+            - name: NEXTCLOUD_AUTOINSTALL_DISABLE
+              value: "1"
+            {{- end }}
+            {{- with .Values.nextcloud.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 80
+          volumeMounts:
+            - name: nextcloud-data
+              mountPath: /var/www/html
+              subPath: html
+            - name: nextcloud-data
+              mountPath: /var/www/html/data
+              subPath: data
+            - name: nextcloud-data
+              mountPath: /var/www/html/config
+              subPath: config
+            - name: php-config
+              mountPath: /usr/local/etc/php/conf.d/nextcloud.ini
+              subPath: nextcloud.ini
+              readOnly: true
+          {{- with .Values.nextcloud.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          # 首次启动时容器内会生成 config/ 等目录，NFS 上权限需放开，因此默认以 root 运行
+          {{- with .Values.nextcloud.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.nextcloud.probes.startup }}
+          {{- if and $.Values.nextcloud.probes.enabled .enabled }}
+          # 首次启动要跑自动安装（实测 2~4 分钟甚至更久）：
+          # 用 startupProbe 给足时间，成功后 liveness 才开始计时，避免安装中被杀重启
+          startupProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: {{ .periodSeconds }}
+            timeoutSeconds: {{ .timeoutSeconds }}
+            failureThreshold: {{ .failureThreshold }}
+          {{- end }}
+          {{- end }}
+          {{- if .Values.nextcloud.probes.enabled }}
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: {{ .Values.nextcloud.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.nextcloud.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.nextcloud.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.nextcloud.probes.liveness.failureThreshold }}
+          readinessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: {{ .Values.nextcloud.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.nextcloud.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.nextcloud.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.nextcloud.probes.readiness.failureThreshold }}
+          {{- end }}
+      volumes:
+        - name: nextcloud-data
+          {{- if .Values.nextcloud.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "nextcloud.pvcName" . }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: php-config
+          configMap:
+            name: {{ include "nextcloud.componentName" (list . "php-config") }}

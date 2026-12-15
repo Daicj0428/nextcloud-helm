@@ -1,0 +1,30 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "nextcloud.componentName" (list . "config") }}
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: nextcloud
+data:
+  # 与 Nextcloud 配置键同名，保留作为运维参考（Nextcloud 中需手动在 config.php 填写）
+  mysql_host: {{ include "nextcloud.mysql.masterService" . | quote }}
+  mysql_port: "3306"
+  mysql_database: {{ .Values.mysql.auth.database | quote }}
+  {{- if .Values.redis.enabled }}
+  redis_host: {{ include "nextcloud.componentName" (list . "redis") | quote }}
+  redis_port: {{ .Values.redis.service.port | quote }}
+  {{- end }}
+  {{- with .Values.nextcloud.configMap.extraData }}
+  {{- toYaml . | nindent 2 }}
+  {{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "nextcloud.componentName" (list . "php-config") }}
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: nextcloud
+data:
+  nextcloud.ini: |
+    {{- tpl .Values.nextcloud.phpConfig . | nindent 4 }}

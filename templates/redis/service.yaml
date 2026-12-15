@@ -1,0 +1,24 @@
+{{- if .Values.redis.enabled }}
+{{- $name := include "nextcloud.componentName" (list . "redis") }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: redis
+spec:
+  # 集群模式必须有 headless 服务：每个 Pod 一个稳定 DNS（<pod>.<svc>.<ns>.svc.cluster.local）
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: client
+      port: {{ .Values.redis.service.port }}
+      targetPort: client
+    - name: bus
+      port: {{ .Values.redis.service.busPort }}
+      targetPort: bus
+  selector:
+    {{- include "nextcloud.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: redis
+{{- end }}

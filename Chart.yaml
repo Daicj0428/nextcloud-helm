@@ -1,0 +1,20 @@
+apiVersion: v2
+name: nextcloud
+description: >-
+  Nextcloud 文件协作平台：Apache/PHP 应用 + MySQL 5.7 主从复制 + Redis Cluster 缓存
+  + OnlyOffice Document Server + 可选 NFS Subdir External Provisioner
+type: application
+version: 1.0.0
+appVersion: "31.0.14"
+kubeVersion: ">=1.19.0-0"
+keywords:
+  - nextcloud
+  - mysql
+  - redis
+  - nfs-provisioner
+  - storageclass
+home: https://nextcloud.com
+sources:
+  - https://github.com/nextcloud/docker
+maintainers:
+  - name: nextcloud_redis maintainers

@@ -1,0 +1,42 @@
+{{- if .Values.onlyoffice.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "nextcloud.componentName" (list . "onlyoffice-config") }}
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: onlyoffice
+data:
+  {{- $jwt := .Values.onlyoffice.jwt.secret }}
+  {{- if not $jwt }}
+  {{- $existing := lookup "v1" "ConfigMap" .Release.Namespace (include "nextcloud.componentName" (list . "onlyoffice-config")) }}
+  {{- if and $existing (hasKey $existing.data "jwt-secret") }}
+  {{- $jwt = index $existing.data "jwt-secret" }}
+  {{- else }}
+  {{- $jwt = randAlphaNum 32 }}
+  {{- end }}
+  {{- end }}
+  # Deployment 的 JWT_SECRET 直接引用这个 key，保持单一来源
+  jwt-secret: {{ $jwt | quote }}
+  jwt-header: {{ .Values.onlyoffice.jwt.header | quote }}
+  # onlyoffice.json 配置（供参考/对接）
+  onlyoffice.json: |
+    {
+      "stores": [
+        {
+          "onlyoffice": {
+            "args": {
+              "url": "http://{{ include "nextcloud.componentName" (list . "onlyoffice") }}.{{ .Release.Namespace }}.svc.cluster.local",
+              "verify_peer_off": true,
+              "jwt_secret": "{{ $jwt }}",
+              "jwt_header": "{{ .Values.onlyoffice.jwt.header }}",
+              "timeout": 120,
+              "conversionTimeout": 120,
+              "max_download_size": 10485760,
+              "max_upload_size": 10485760
+            }
+          }
+        }
+      ]
+    }
+{{- end }}

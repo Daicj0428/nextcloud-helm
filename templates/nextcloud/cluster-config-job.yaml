@@ -1,0 +1,178 @@
+{{- if and .Values.redis.enabled .Values.nextcloud.clusterConfigJob.enabled }}
+{{- $name := include "nextcloud.fullname" . }}
+{{- $redisName := include "nextcloud.componentName" (list . "redis") }}
+{{- $job := .Values.nextcloud.clusterConfigJob }}
+{{- $nextcloudFQDN := printf "%s.%s.svc.cluster.local" $name .Release.Namespace }}
+{{- $nextcloudInternalURL := printf "http://%s:%v" $nextcloudFQDN .Values.nextcloud.service.port }}
+{{- $onlyofficeFQDN := printf "%s.%s.svc.cluster.local" (include "nextcloud.componentName" (list . "onlyoffice")) .Release.Namespace }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}-cluster-config
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: nextcloud
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ $job.backoffLimit }}
+  activeDeadlineSeconds: {{ $job.activeDeadlineSeconds }}
+  ttlSecondsAfterFinished: {{ $job.ttlSecondsAfterFinished }}
+  template:
+    metadata:
+      labels:
+        {{- include "nextcloud.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: nextcloud-redis-config
+    spec:
+      restartPolicy: Never
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: occ-config
+          image: {{ include "nextcloud.image" .Values.nextcloud.image }}
+          imagePullPolicy: {{ .Values.nextcloud.image.pullPolicy }}
+          env:
+            - name: TZ
+              value: {{ .Values.nextcloud.timezone | quote }}
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $redisName }}
+                  key: redis-password
+            - name: REDIS_SEEDS
+              value: {{- range $i := until (int .Values.redis.replicas) }} {{ $redisName }}-{{ $i }}.{{ $redisName }}.{{ $.Release.Namespace }}.svc.cluster.local:6379{{ end }}
+            - name: NEXTCLOUD_FQDN
+              value: {{ $nextcloudFQDN | quote }}
+            - name: NEXTCLOUD_INTERNAL_URL
+              value: {{ $nextcloudInternalURL | quote }}
+            {{- if .Values.onlyoffice.enabled }}
+            - name: ONLYOFFICE_FQDN
+              value: {{ $onlyofficeFQDN | quote }}
+            - name: ONLYOFFICE_INTERNAL_URL
+              value: "http://{{ $onlyofficeFQDN }}:{{ .Values.onlyoffice.service.httpPort }}"
+            - name: ONLYOFFICE_BROWSER_URL
+              value: {{ .Values.onlyoffice.browserUrl | default "" | quote }}
+            - name: ONLYOFFICE_JWT_SECRET
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "nextcloud.componentName" (list . "onlyoffice-config") }}
+                  key: jwt-secret
+            - name: ONLYOFFICE_JWT_HEADER
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "nextcloud.componentName" (list . "onlyoffice-config") }}
+                  key: jwt-header
+            {{- end }}
+            - name: WAIT_RETRIES
+              value: {{ $job.waitRetries | quote }}
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+
+              log() { echo "[nextcloud-redis-config] $*"; }
+              OCC="php /var/www/html/occ"
+
+              log "等待 Nextcloud 完成安装"
+              tries=0
+              while true; do
+                if $OCC status --output=json 2>/dev/null | grep -q '"installed":true'; then
+                  log "安装已完成"
+                  break
+                fi
+                tries=$((tries + 1))
+                if [ "$tries" -ge "$WAIT_RETRIES" ]; then
+                  log "错误: 等待安装超时（${WAIT_RETRIES} 轮）"
+                  exit 1
+                fi
+                sleep 10
+              done
+
+              log "把集群内服务域名加入 trusted_domains"
+              php -r '
+                require "/var/www/html/lib/base.php";
+                $cfg = \OC::$server->get(\OC\SystemConfig::class);
+                $domains = $cfg->getValue("trusted_domains", []);
+                foreach (array_filter([getenv("NEXTCLOUD_FQDN"), getenv("ONLYOFFICE_FQDN")]) as $d) {
+                  if (!in_array($d, $domains, true)) { $domains[] = $d; }
+                }
+                $cfg->setValue("trusted_domains", array_values($domains));
+              '
+
+              log "写入 memcache / filelocking 配置"
+              $OCC config:system:set memcache.local --value='\OC\Memcache\APCu'
+              $OCC config:system:set memcache.distributed --value='\OC\Memcache\Redis'
+              $OCC config:system:set memcache.locking --value='\OC\Memcache\Redis'
+              $OCC config:system:set filelocking.enabled --value=true --type=boolean
+
+              # 清掉旧的配置（包括扁平点号键），redis.cluster 必须写成嵌套数组
+              $OCC config:system:delete redis >/dev/null 2>&1 || true
+              $OCC config:system:delete redis.cluster.seeds >/dev/null 2>&1 || true
+              $OCC config:system:delete redis.cluster.password >/dev/null 2>&1 || true
+
+              log "写入 Redis Cluster 节点列表: ${REDIS_SEEDS}"
+              php -r '
+                require "/var/www/html/lib/base.php";
+                $seeds = array_values(array_filter(explode(" ", trim(getenv("REDIS_SEEDS")))));
+                $cfg = \OC::$server->get(\OC\SystemConfig::class);
+                $cfg->setValue("redis.cluster", [
+                  "seeds" => $seeds,
+                  "password" => getenv("REDIS_PASSWORD"),
+                ]);
+              '
+
+              log "验证 PHP 能连上 Redis Cluster"
+              php -r '
+                include "/var/www/html/config/config.php";
+                $c = $CONFIG["redis.cluster"] ?? null;
+                if (!$c) { fwrite(STDERR, "redis.cluster not written"); exit(1); }
+                $pass = $c["password"] ?? "";
+                echo "seeds => ", implode(",", $c["seeds"]), PHP_EOL;
+                $rc = new RedisCluster(null, $c["seeds"], 1.5, 1.5, true, $pass !== "" ? $pass : null);
+                $rc->set("helm-probe", "ok", 60);
+                echo "GET helm-probe => ", $rc->get("helm-probe"), PHP_EOL;
+              '
+
+              if [ -n "${ONLYOFFICE_INTERNAL_URL:-}" ]; then
+                log "配置 OnlyOffice 连接器: 内部地址=${ONLYOFFICE_INTERNAL_URL}"
+                if ! $OCC app:list --output=json 2>/dev/null | grep -q '"onlyoffice"'; then
+                  log "onlyoffice 应用不存在，尝试从应用商店安装"
+                  $OCC app:install onlyoffice >/tmp/onlyoffice-install.log 2>&1 || log "警告: onlyoffice 应用安装失败，可在应用商店手动安装后重跑本 Job"
+                fi
+                if $OCC app:list --output=json 2>/dev/null | grep -q '"onlyoffice"'; then
+                  $OCC app:enable onlyoffice >/dev/null 2>&1 || true
+                  $OCC config:app:set onlyoffice DocumentServerInternalUrl --value="$ONLYOFFICE_INTERNAL_URL" >/dev/null
+                  $OCC config:app:set onlyoffice StorageUrl --value="$NEXTCLOUD_INTERNAL_URL" >/dev/null
+                  if [ -n "${ONLYOFFICE_BROWSER_URL:-}" ]; then
+                    $OCC config:app:set onlyoffice DocumentServerUrl --value="$ONLYOFFICE_BROWSER_URL" >/dev/null
+                  fi
+                  $OCC config:app:set onlyoffice jwt_secret --value="$ONLYOFFICE_JWT_SECRET" >/dev/null
+                  $OCC config:app:set onlyoffice jwt_header --value="$ONLYOFFICE_JWT_HEADER" >/dev/null
+                  $OCC config:app:set onlyoffice verify_peer_off --value=true >/dev/null
+                  log "OnlyOffice 连接器配置完成"
+                else
+                  log "注意: 镜像内没有 onlyoffice 应用，跳过连接器配置（应用市场安装后可重试本 Job）"
+                fi
+              fi
+
+              log "完成"
+          volumeMounts:
+            - name: nextcloud-data
+              mountPath: /var/www/html
+              subPath: html
+            - name: nextcloud-data
+              mountPath: /var/www/html/data
+              subPath: data
+            - name: nextcloud-data
+              mountPath: /var/www/html/config
+              subPath: config
+      volumes:
+        - name: nextcloud-data
+          persistentVolumeClaim:
+            claimName: {{ include "nextcloud.pvcName" . }}
+{{- end }}

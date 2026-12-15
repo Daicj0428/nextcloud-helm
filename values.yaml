@@ -1,0 +1,514 @@
+# =============================================================================
+#  nextcloud Helm Chart —— 默认 values
+#
+#  安装：
+#    helm install nextcloud ./nextcloud-helm -n nextcloud --create-namespace
+# =============================================================================
+
+# 覆盖 Chart 名称 / 完整资源名前缀
+nameOverride: ""
+fullnameOverride: ""
+
+# 拉取私有镜像仓库所需的凭据
+imagePullSecrets: []
+
+# 追加到所有资源上的标签
+commonLabels: {}
+
+# 全局默认 StorageClass；各组件可用 <组件>.persistence.storageClassName 单独覆盖
+# 置空字符串表示使用集群默认 StorageClass
+# 推荐直接使用集群已有的 NFS StorageClass
+# 若集群没有可用 SC，再把 nfsProvisioner.enabled 设为 true 走自带 provisioner
+storageClassName: csi-cephfs-sc
+
+# 全局调度约束（对所有 Pod 生效）
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# 所有 Pod 的附加注解 / 标签
+podAnnotations: {}
+podLabels: {}
+
+# =============================================================================
+#  命名空间配额与默认资源限制（对应 2-ResourceQuota.yaml / 3-limitRange.yaml）
+# =============================================================================
+resourceQuota:
+  enabled: true
+  hard:
+    requests.cpu: "6"
+    requests.memory: 8Gi
+    limits.cpu: "10"
+    limits.memory: 16Gi
+    # 对象数量：Redis 6 副本 + MySQL 2 + OnlyOffice 5 个 PVC + Nextcloud 1 = 14 个 PVC，
+    # 再留出 hook Job 及其 ConfigMap 的余量
+    pods: "20"
+    persistentvolumeclaims: "20"
+    services: "12"
+    configmaps: "25"
+    secrets: "12"
+
+limitRange:
+  enabled: true
+  container:
+    # 未声明 limits/requests 的容器使用的默认值
+    default:
+      cpu: 250m
+      memory: 256Mi
+    defaultRequest:
+      cpu: 50m
+      memory: 64Mi
+    max:
+      cpu: "1"
+      memory: 2Gi
+    min:
+      cpu: 10m
+      memory: 32Mi
+
+# =============================================================================
+#  NFS Subdir External Provisioner + StorageClass
+#  注意：镜像仓库名请按实际环境调整。
+# =============================================================================
+nfsProvisioner:
+  # 集群已有可用 SC（例如 managed-nfs-storage）时保持 false；
+  # 只有集群完全没有 NFS SC 时才设为 true，由本 chart 自带 provisioner 建 SC。
+  enabled: false
+  # 资源名后缀，最终名称 = <fullname>-<name>
+  name: nfs-client-provisioner
+  image:
+    repository: registry.k8s.io/sig-storage/nfs-subdir-external-provisioner
+    tag: v4.0.0
+    pullPolicy: IfNotPresent
+  provisionerName: k8s-sigs.io/nfs-subdir-external-provisioner
+  strategy: Recreate
+  nfs:
+    server: nfs.example.com
+    path: /data/nfs-sc
+  resources: {}
+  serviceAccount:
+    create: true
+    # 留空则使用 <fullname>-<name>
+    name: ""
+  # 集群级资源名，避免与其他 Provisioner 冲突
+  rbac:
+    create: true
+    clusterRoleName: nfs-client-provisioner-runner
+    clusterRoleBindingName: run-nfs-client-provisioner
+    roleName: leader-locking-nfs-client-provisioner
+    roleBindingName: leader-locking-nfs-client-provisioner
+  storageClass:
+    create: true
+    name: nfs-client
+    isDefault: false
+    reclaimPolicy: Delete
+    volumeBindingMode: Immediate
+    allowVolumeExpansion: true
+    parameters:
+      archiveOnDelete: "false"
+
+# =============================================================================
+#  MySQL 5.7 一主一从
+# =============================================================================
+mysql:
+  image:
+    repository: docker.io/library/mysql
+    tag: "5.7"
+    pullPolicy: IfNotPresent
+
+  auth:
+    rootPassword: CHANGE_ME_ROOT_PASSWORD
+    # root 账号允许来源主机：hook Job 需要从其他 Pod 以 root 连接主/从库执行复制配置
+    # 若设为 localhost，则必须以 kubectl exec 方式手动初始化复制
+    rootHost: "%"
+    database: nextcloud
+    username: nextcloud
+    password: CHANGE_ME_APP_PASSWORD
+    # 复用已有 Secret 时填写（此时不会创建新 Secret）
+    existingSecret: ""
+    secretKeys:
+      rootPassword: root-password
+      username: username
+      password: password
+      replicationPassword: replication-password
+
+  # 主从复制：由 post-install/post-upgrade 的 Helm hook Job 自动建立
+  replication:
+    enabled: true
+    username: slave
+    password: "CHANGE_ME_REPLICATION_PASSWORD"
+    job:
+      image:
+        repository: docker.io/library/mysql
+        tag: "5.7"
+        pullPolicy: IfNotPresent
+      backoffLimit: 4
+      activeDeadlineSeconds: 1800
+      ttlSecondsAfterFinished: 3600
+      # 等待主/从可连接的轮数（每轮 5s）
+      waitRetries: 60
+      # 校验复制线程的轮数 * 间隔秒
+      verifyRetries: 30
+      verifyIntervalSeconds: 10
+
+  # 主/从共用的初始化容器（修正 NFS 上数据目录属主）
+  initContainer:
+    image:
+      repository: docker.io/library/busybox
+      tag: "1.35"
+      pullPolicy: IfNotPresent
+    resources:
+      requests:
+        cpu: 10m
+        memory: 32Mi
+
+  master:
+    replicaCount: 1
+    config: |
+      [mysqld]
+      server-id=1
+      log_bin=mysql-bin
+      binlog_format=ROW
+      expire_logs_days=3
+      max_binlog_size=50M
+      innodb_buffer_pool_size=512M
+      character-set-server=utf8mb4
+      collation-server=utf8mb4_unicode_ci
+      default-storage-engine=INNODB
+      skip-name-resolve
+      max_connections=100
+      bind-address=0.0.0.0
+      innodb_flush_log_at_trx_commit=2
+      sync_binlog=0
+      skip-host-cache
+      skip-slave-start
+
+      # 排序 / 连接缓冲区
+      sort_buffer_size=2M
+      read_buffer_size=2M
+      read_rnd_buffer_size=2M
+      join_buffer_size=2M
+
+      # 临时表
+      tmp_table_size=64M
+      max_heap_table_size=64M
+
+      [client]
+      default-character-set=utf8mb4
+    persistence:
+      enabled: true
+      # 使用已有 PVC 时填写
+      existingClaim: ""
+      storageClassName: ""
+      accessModes:
+        - ReadWriteOnce
+      size: 10Gi
+      annotations: {}
+    resources:
+      requests:
+        cpu: 200m
+        memory: 1Gi
+      limits:
+        cpu: 500m
+        memory: 2Gi
+    extraEnv: []
+
+  slave:
+    replicaCount: 1
+    config: |
+      [mysqld]
+      server-id=2
+      relay-log=relay-bin
+      log_bin=mysql-bin
+      read_only=1
+      innodb_buffer_pool_size=256M
+      character-set-server=utf8mb4
+      collation-server=utf8mb4_unicode_ci
+      skip-name-resolve
+      max_connections=100
+      bind-address=0.0.0.0
+      innodb_flush_log_at_trx_commit=2
+      sync_binlog=0
+      skip-host-cache
+      skip-slave-start
+
+      [client]
+      default-character-set=utf8mb4
+    persistence:
+      enabled: true
+      existingClaim: ""
+      storageClassName: ""
+      accessModes:
+        - ReadWriteOnce
+      size: 10Gi
+      annotations: {}
+    resources:
+      requests:
+        cpu: 200m
+        memory: 512Mi
+      limits:
+        cpu: 500m
+        memory: 1Gi
+    extraEnv: []
+
+# =============================================================================
+#  Redis（集群模式）：默认 6 节点 = 3 主 3 从
+# =============================================================================
+redis:
+  enabled: true
+  image:
+    # redis 6.2+ 支持 cluster-enabled；用 Pod 主机名寻址需要 7.0+
+    repository: docker.io/library/redis
+    tag: 6.2-alpine
+    pullPolicy: IfNotPresent
+  # 节点总数，必须是 (replicasPerMaster + 1) 的整数倍；6 且 replicasPerMaster=1 => 3 主 3 从
+  replicas: 6
+  cluster:
+    # 每个主节点配几个从节点
+    replicasPerMaster: 1
+    # Redis 7.0+ 支持：集群内用 Pod 主机名寻址，Pod 重建换 IP 也不会散
+    # 6.2 只能按 Pod IP 建集群，Pod 重建后需要重新初始化（见 README）
+    useHostnameAddresses: false
+  auth:
+    # 通过命令行参数注入，不写进 ConfigMap
+    password: CHANGE_ME_REDIS_PASSWORD
+  # 支持 tpl 渲染；requirepass/masterauth 由容器参数注入
+  config: |
+    bind 0.0.0.0
+    port 6379
+    cluster-enabled yes
+    cluster-config-file /data/nodes.conf
+    cluster-node-timeout 15000
+    appendonly yes
+    appendfilename "appendonly.aof"
+    protected-mode no
+    dir /data
+    maxmemory 256mb
+    maxmemory-policy allkeys-lru
+    save 900 1
+    save 300 10
+    save 60 10000
+    stop-writes-on-bgsave-error no
+    rdbcompression yes
+    rdbchecksum yes
+    dbfilename dump.rdb
+  service:
+    port: 6379
+    # cluster bus 端口 = 客户端端口 + 10000
+    busPort: 16379
+  # 初始化集群的 hook Job（post-install / post-upgrade 各跑一次，幂等）
+  initJob:
+    backoffLimit: 3
+    activeDeadlineSeconds: 1800
+    ttlSecondsAfterFinished: 300
+    waitRetries: 60
+    waitIntervalSeconds: 5
+  persistence:
+    enabled: true
+    storageClassName: ""
+    accessModes:
+      - ReadWriteOnce
+    size: 1Gi
+    annotations: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 192Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  # 追加环境变量，例如 [{name: FOO, value: "bar"}]
+  extraEnv: []
+
+# =============================================================================
+#  Nextcloud 应用（Apache + PHP）
+# =============================================================================
+nextcloud:
+  enabled: true
+  image:
+    repository: docker.io/library/nextcloud
+    tag: 31-apache
+    pullPolicy: IfNotPresent
+  replicaCount: 1
+  timezone: Asia/Shanghai
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  # 自动安装：Helm 装完即可用（推荐）。关闭后走 Web 安装向导，需手工填数据库/Redis。
+  autoInstall:
+    enabled: true
+    adminUser: admin
+    adminPassword: CHANGE_ME_ADMIN_PASSWORD
+    # 访问域名/IP，安装时写入 trusted_domains
+    trustedDomains:
+      - nextcloud.example.com
+      - localhost
+  # 安装完成后用 occ 写入 Redis Cluster / memcache 配置（post-install hook Job）
+  clusterConfigJob:
+    enabled: true
+    backoffLimit: 3
+    activeDeadlineSeconds: 1800
+    ttlSecondsAfterFinished: 300
+    # 等 Nextcloud 安装完成的最大轮询次数（每 10s 一次）
+    waitRetries: 120
+  # 供运维参考的 ConfigMap（不挂载到 Pod）
+  configMap:
+    extraData: {}
+  # PHP 配置（挂载为 /usr/local/etc/php/conf.d/nextcloud.ini）
+  phpConfig: |
+    memory_limit = 512M
+    upload_max_filesize = 10G
+    post_max_size = 10G
+    max_execution_time = 360
+    max_input_time = 360
+    output_buffering = 0
+    date.timezone = Asia/Shanghai
+    opcache.enable=1
+    opcache.interned_strings_buffer=8
+    opcache.max_accelerated_files=10000
+    opcache.memory_consumption=128
+    opcache.save_comments=1
+    opcache.revalidate_freq=1
+  persistence:
+    enabled: true
+    # 使用已有 PVC 时填写
+    existingClaim: ""
+    storageClassName: ""
+    accessModes:
+      - ReadWriteMany
+    size: 10Gi
+    annotations: {}
+  # 探针：首次启动要跑自动安装（建库连接、建管理员、初始化 schema），实测 2~4 分钟甚至更久，
+  # 所以用 startupProbe 兜底（最多等 failureThreshold*periodSeconds 秒），
+  # startup 成功前 liveness 不生效，安装慢也不会被反复重启。
+  probes:
+    # 首次安装要在 NFS 上 rsync 整个 /usr/src/nextcloud（>1GB），慢速 NFS 上可能超过 30 分钟；
+    # 探针会被判死导致重启、安装永远装不完，所以默认关闭。存储正常后可改 true。
+    enabled: false
+    startup:
+      enabled: true
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 90          # 90*10s = 15 分钟
+    liveness:
+      initialDelaySeconds: 30
+      periodSeconds: 30
+      timeoutSeconds: 5
+      failureThreshold: 5
+    readiness:
+      initialDelaySeconds: 20
+      periodSeconds: 15
+      timeoutSeconds: 5
+      failureThreshold: 6
+  resources:
+    requests:
+      cpu: 200m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+  # 追加环境变量，例如 [{name: FOO, value: "bar"}]
+  env: []
+  service:
+    type: NodePort
+    port: 80
+    # 仅 type=NodePort 时生效
+    nodePort: 32048
+  ingress:
+    enabled: false
+    className: ""
+    host: nextcloud.example.com
+    path: /
+    pathType: Prefix
+    annotations: {}
+    tls:
+      enabled: false
+      secretName: nextcloud-tls
+
+# =============================================================================
+#  helm test 使用的镜像（busybox，内置 wget / nc）
+# =============================================================================
+tests:
+  image:
+    # busybox（内置 wget / nc）
+    repository: docker.io/library/busybox
+    tag: "1.35"
+    pullPolicy: IfNotPresent
+
+# =============================================================================
+#  OnlyOffice Document Server（文档在线编辑）
+#  单副本 + 5 个独立 PVC + ClusterIP/NodePort
+#  注意：浏览器需要能直接访问它，所以默认额外开一个 NodePort（32049）
+# =============================================================================
+onlyoffice:
+  enabled: true
+  replicaCount: 1
+  image:
+    repository: docker.io/onlyoffice/documentserver
+    tag: "8.2.2"
+    pullPolicy: IfNotPresent
+  # JWT 加密：与 Nextcloud 的 onlyoffice 连接器共用同一密钥
+  # secret 留空 = 首次安装自动生成 32 位随机串，保存在 ConfigMap
+  #   <fullname>-onlyoffice-config 的 jwt-secret 里，升级时复用不轮换
+  jwt:
+    enabled: true
+    secret: ""
+    header: Authorization
+  # 浏览器访问 ONLYOFFICE Docs 的地址（如 http://192.0.2.10:32049）
+  # 留空 = cluster-config Job 不改动 Nextcloud 中已设置的 DocumentServerUrl，
+  # 由管理员在 Nextcloud → 管理设置 → ONLYOFFICE 中填写（必须浏览器可达）
+  browserUrl: ""
+  service:
+    type: ClusterIP
+    httpPort: 80
+    httpsPort: 443
+    # 浏览器直连用；和 nextcloud.service.nodePort 一样，换命名空间测试时可能撞端口
+    nodePort:
+      enabled: true
+      port: 32049
+  persistence:
+    storageClassName: ""
+    volumes:
+      data:
+        size: 5Gi
+        accessMode: ReadWriteOnce
+      logs:
+        size: 2Gi
+        accessMode: ReadWriteOnce
+      db:
+        size: 5Gi
+        accessMode: ReadWriteOnce
+      rabbitmq:
+        size: 2Gi
+        accessMode: ReadWriteOnce
+      redis:
+        size: 2Gi
+        accessMode: ReadWriteOnce
+  probes:
+    enabled: true
+    startup:
+      enabled: true
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 60          # 60*10s = 10 分钟
+    liveness:
+      initialDelaySeconds: 180
+      periodSeconds: 30
+      timeoutSeconds: 10
+      failureThreshold: 3
+    readiness:
+      initialDelaySeconds: 120
+      periodSeconds: 15
+      timeoutSeconds: 5
+      failureThreshold: 3
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: 1000m
+      memory: 2Gi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}

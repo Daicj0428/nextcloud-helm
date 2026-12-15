@@ -1,0 +1,84 @@
+{{- if .Values.mysql.replication.enabled }}
+{{- $jobName := include "nextcloud.componentName" (list . "mysql-replication") }}
+{{- $secretName := include "nextcloud.mysql.secretName" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $jobName }}-script
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: mysql-replication
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation
+data:
+  replicate.sh: |
+    {{- .Files.Get "files/replicate.sh" | nindent 4 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $jobName }}
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: mysql-replication
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: {{ .Values.mysql.replication.job.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.mysql.replication.job.activeDeadlineSeconds }}
+  {{- if .Values.mysql.replication.job.ttlSecondsAfterFinished }}
+  ttlSecondsAfterFinished: {{ .Values.mysql.replication.job.ttlSecondsAfterFinished }}
+  {{- end }}
+  template:
+    metadata:
+      labels:
+        {{- include "nextcloud.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: mysql-replication
+    spec:
+      restartPolicy: OnFailure
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: configure-replication
+          image: {{ include "nextcloud.image" .Values.mysql.replication.job.image }}
+          imagePullPolicy: {{ .Values.mysql.replication.job.image.pullPolicy }}
+          command: ["/bin/sh", "/scripts/replicate.sh"]
+          env:
+            - name: MASTER_HOST
+              value: {{ include "nextcloud.mysql.masterService" . }}
+            - name: SLAVE_HOST
+              value: {{ include "nextcloud.mysql.slaveService" . }}
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ .Values.mysql.auth.secretKeys.rootPassword }}
+            - name: REPLICATION_USER
+              value: {{ .Values.mysql.replication.username | quote }}
+            - name: REPLICATION_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ .Values.mysql.auth.secretKeys.replicationPassword }}
+            - name: WAIT_RETRIES
+              value: {{ .Values.mysql.replication.job.waitRetries | quote }}
+            - name: VERIFY_RETRIES
+              value: {{ .Values.mysql.replication.job.verifyRetries | quote }}
+            - name: VERIFY_INTERVAL
+              value: {{ .Values.mysql.replication.job.verifyIntervalSeconds | quote }}
+          volumeMounts:
+            - name: script
+              mountPath: /scripts
+              readOnly: true
+      volumes:
+        - name: script
+          configMap:
+            name: {{ $jobName }}-script
+            defaultMode: 0555
+{{- end }}

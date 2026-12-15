@@ -1,0 +1,20 @@
+{{- $name := include "nextcloud.fullname" . }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: nextcloud
+spec:
+  type: {{ .Values.nextcloud.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.nextcloud.service.port }}
+      targetPort: http
+      {{- if and (eq .Values.nextcloud.service.type "NodePort") .Values.nextcloud.service.nodePort }}
+      nodePort: {{ .Values.nextcloud.service.nodePort }}
+      {{- end }}
+  selector:
+    {{- include "nextcloud.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: nextcloud

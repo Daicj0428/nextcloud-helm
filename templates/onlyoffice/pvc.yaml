@@ -1,0 +1,23 @@
+{{- if .Values.onlyoffice.enabled }}
+{{- $name := include "nextcloud.componentName" (list . "onlyoffice") }}
+{{- $sc := include "nextcloud.storageClassName" (dict "ctx" . "persistence" .Values.onlyoffice.persistence) }}
+{{- range $vol, $cfg := .Values.onlyoffice.persistence.volumes }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ printf "%s-%s" $name $vol | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "nextcloud.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: onlyoffice
+spec:
+  accessModes:
+    - {{ $cfg.accessMode | default "ReadWriteOnce" }}
+  resources:
+    requests:
+      storage: {{ $cfg.size }}
+  {{- if $sc }}
+  storageClassName: {{ $sc }}
+  {{- end }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,55 @@
+# 私有 Harbor 镜像覆盖示例（Chart 默认值使用官方镜像地址）
+# 请将 harbor.example.com 替换为实际 Harbor 地址，browserUrl 换成浏览器可达的地址
+# 用法：
+#   helm install nextcloud ./nextcloud-helm -n nextcloud --create-namespace \
+#     -f ./nextcloud-helm/values-harbor.yaml
+
+imagePullSecrets: []
+
+storageClassName: csi-cephfs-sc
+
+nfsProvisioner:
+  image:
+    repository: harbor.example.com/library/nfs-subdir-external-provisioner
+    tag: v4.0.0
+
+mysql:
+  image:
+    repository: harbor.example.com/nextcloud/mysql
+    tag: "5.7"
+  replication:
+    job:
+      image:
+        repository: harbor.example.com/nextcloud/mysql
+        tag: "5.7"
+  initContainer:
+    image:
+      repository: harbor.example.com/nextcloud/busybox
+      tag: "1.35"
+
+redis:
+  image:
+    repository: harbor.example.com/nextcloud/redis
+    tag: 6.2-alpine
+
+nextcloud:
+  image:
+    repository: harbor.example.com/nextcloud/nextcloud
+    tag: 31-apache
+  service:
+    nodePort: 32058
+
+tests:
+  image:
+    repository: harbor.example.com/nextcloud/busybox
+    tag: "1.35"
+
+onlyoffice:
+  image:
+    repository: harbor.example.com/nextcloud/onlyoffice-documentserver
+    tag: "8.2.2"
+  # 浏览器直连 ONLYOFFICE 的地址（由 cluster-config Job 写入 Nextcloud 连接器的 DocumentServerUrl）
+  browserUrl: http://192.0.2.10:32059
+  service:
+    nodePort:
+      port: 32059

@@ -1,0 +1,104 @@
+{{- $fullname := include "nextcloud.fullname" . -}}
+{{- $mysqlHost := include "nextcloud.mysql.masterService" . -}}
+{{- $redisHost := include "nextcloud.componentName" (list . "redis") -}}
+{{- $secretName := include "nextcloud.mysql.secretName" . -}}
+==============================================================
+ Nextcloud 已部署到命名空间 {{ .Release.Namespace }}（release: {{ .Release.Name }}）
+==============================================================
+
+1) 访问入口
+{{- if .Values.nextcloud.ingress.enabled }}
+   Ingress 主机: {{ .Values.nextcloud.ingress.host }}
+   {{- if .Values.nextcloud.ingress.tls.enabled }}
+   TLS    : 已启用（Secret: {{ .Values.nextcloud.ingress.tls.secretName }}）
+   {{- end }}
+{{- else if eq .Values.nextcloud.service.type "NodePort" }}
+   http://<任意节点IP>:{{ .Values.nextcloud.service.nodePort }}
+{{- else }}
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ $fullname }} {{ .Values.nextcloud.service.port }}:{{ .Values.nextcloud.service.port }}
+   然后访问 http://127.0.0.1:{{ .Values.nextcloud.service.port }}
+{{- end }}
+
+{{- if .Values.nextcloud.autoInstall.enabled }}
+   Nextcloud 会自动执行安装（occ maintenance:install），管理员账号：
+     用户名 : {{ .Values.nextcloud.autoInstall.adminUser }}
+     密码   : {{ .Values.nextcloud.autoInstall.adminPassword }}
+   trusted_domains: {{ join ", " .Values.nextcloud.autoInstall.trustedDomains }}
+{{- else }}
+   自动安装已关闭，首次访问会进入 Nextcloud 安装向导，填写：
+     数据库类型  : MySQL/MariaDB
+     数据库主机  : {{ $mysqlHost }}:3306
+     数据库名称  : {{ .Values.mysql.auth.database }}
+     数据库用户  : {{ .Values.mysql.auth.username }}
+     数据库密码  : kubectl -n {{ .Release.Namespace }} get secret {{ $secretName }} -o jsonpath='{.data.{{ .Values.mysql.auth.secretKeys.password }}}' | base64 -d
+{{- end }}
+{{- if .Values.redis.enabled }}
+
+   Redis Cluster（由 cluster-config hook Job 在安装完成后自动写入，也可手动执行 occ 配置）：
+     节点数 : {{ .Values.redis.replicas }}（{{ .Values.redis.cluster.replicasPerMaster }} 从/主）
+     服务   : {{ $redisHost }}:{{ .Values.redis.service.port }}
+     密码   : {{ .Values.redis.auth.password }}
+{{- end }}
+{{- if .Values.onlyoffice.enabled }}
+{{- $ooName := include "nextcloud.componentName" (list . "onlyoffice") }}
+{{- $ooInternal := printf "http://%s.%s.svc.cluster.local:%v" $ooName .Release.Namespace .Values.onlyoffice.service.httpPort }}
+{{- $ncInternal := printf "http://%s.%s.svc.cluster.local:%v" $fullname .Release.Namespace .Values.nextcloud.service.port }}
+
+{{- if .Values.onlyoffice.service.nodePort.enabled }}
+   OnlyOffice : 浏览器直连端口 {{ .Values.onlyoffice.service.nodePort.port }}（需在 Nextcloud 应用商店安装 onlyoffice 应用）
+{{- else }}
+   OnlyOffice : 集群内服务 {{ $ooName }}:{{ .Values.onlyoffice.service.httpPort }}（需在 Nextcloud 应用商店安装 onlyoffice 应用）
+{{- end }}
+
+   OnlyOffice 安装后配置（Nextcloud 管理设置 → ONLYOFFICE）：
+     1. 在 Nextcloud 应用商店安装并启用 OnlyOffice 连接器应用
+     2. 填写以下信息：
+        ONLYOFFICE Docs 地址（浏览器访问）:
+{{- if .Values.onlyoffice.service.nodePort.enabled }}
+          http://<任意节点IP>:{{ .Values.onlyoffice.service.nodePort.port }}
+{{- else }}
+          kubectl -n {{ .Release.Namespace }} port-forward svc/{{ $ooName }} {{ .Values.onlyoffice.service.httpPort }}:{{ .Values.onlyoffice.service.httpPort }}
+          然后填 http://127.0.0.1:{{ .Values.onlyoffice.service.httpPort }}
+{{- end }}
+        服务器内部请求 ONLYOFFICE Docs 的地址:
+          {{ $ooInternal }}
+        ONLYOFFICE Docs 内部请求服务器的地址:
+          {{ $ncInternal }}
+{{- if .Values.onlyoffice.jwt.enabled }}
+        密钥（JWT）:
+          kubectl -n {{ .Release.Namespace }} get cm {{ include "nextcloud.componentName" (list . "onlyoffice-config") }} -o jsonpath='{.data.jwt-secret}'
+        授权标头:
+          {{ .Values.onlyoffice.jwt.header }}
+{{- else }}
+        密钥（JWT）: 留空（已关闭 JWT）
+{{- end }}
+     3. 若 ONLYOFFICE Docs 使用 https 自签证书，勾选“关闭证书校验（不安全）”
+     4. 保存后点击连接测试；编辑由浏览器直接访问 ONLYOFFICE Docs 地址
+     说明：ONLYOFFICE Docs 地址必须是浏览器可达的地址；两个“内部…”地址供集群内互访
+{{- end }}
+
+2) 组件状态
+{{- if .Values.nfsProvisioner.enabled }}
+   - NFS Provisioner : {{ include "nextcloud.nfs.name" . }}（StorageClass: {{ .Values.nfsProvisioner.storageClass.name }}）
+{{- end }}
+   - MySQL Master    : {{ $mysqlHost }}（StatefulSet）
+{{- if .Values.mysql.replication.enabled }}
+   - MySQL Slave     : {{ include "nextcloud.mysql.slaveService" . }}（复制由 Helm hook Job 自动建立）
+{{- end }}
+{{- if .Values.redis.enabled }}
+   - Redis           : {{ $redisHost }}
+{{- end }}
+   - Nextcloud       : {{ $fullname }}
+
+   查看：
+     kubectl -n {{ .Release.Namespace }} get pods,pvc,svc
+     kubectl -n {{ .Release.Namespace }} logs {{ include "nextcloud.componentName" (list . "mysql-replication") }} --tail=50
+
+3) 校验
+     helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
+     kubectl -n {{ .Release.Namespace }} exec -it {{ $mysqlHost }}-0 -c mysql -- mysql -uroot -p -e "SHOW MASTER STATUS; SHOW SLAVE STATUS\G"
+
+4) 注意
+   - 数据库口令统一放在 {{ $secretName }}。
+   - 卸载：helm uninstall {{ .Release.Name }} -n {{ .Release.Namespace }}
+     会删除各组件 PVC（StatefulSet 设置 whenDeleted: Delete）；需要保留数据请先备份。

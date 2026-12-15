@@ -1,0 +1,70 @@
+{{- if .Values.nfsProvisioner.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "nextcloud.nfs.name" . }}
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: nfs-provisioner
+spec:
+  replicas: 1
+  strategy:
+    type: {{ .Values.nfsProvisioner.strategy }}
+  selector:
+    matchLabels:
+      {{- include "nextcloud.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: nfs-provisioner
+  template:
+    metadata:
+      labels:
+        {{- include "nextcloud.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: nfs-provisioner
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "nextcloud.nfs.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: nfs-client-provisioner
+          image: {{ include "nextcloud.image" .Values.nfsProvisioner.image }}
+          imagePullPolicy: {{ .Values.nfsProvisioner.image.pullPolicy }}
+          env:
+            - name: PROVISIONER_NAME
+              value: {{ .Values.nfsProvisioner.provisionerName }}
+            - name: NFS_SERVER
+              value: {{ .Values.nfsProvisioner.nfs.server }}
+            - name: NFS_PATH
+              value: {{ .Values.nfsProvisioner.nfs.path }}
+          volumeMounts:
+            - name: nfs-client-root
+              mountPath: /persistentvolumes
+          {{- with .Values.nfsProvisioner.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: nfs-client-root
+          nfs:
+            server: {{ .Values.nfsProvisioner.nfs.server }}
+            path: {{ .Values.nfsProvisioner.nfs.path }}
+{{- end }}

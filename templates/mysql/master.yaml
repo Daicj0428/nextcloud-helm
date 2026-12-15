@@ -1,0 +1,202 @@
+{{- $name := include "nextcloud.mysql.masterService" . }}
+{{- $component := "mysql-master" }}
+{{- $secretName := include "nextcloud.mysql.secretName" . }}
+{{- $persistence := .Values.mysql.master.persistence }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-config
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: {{ $component }}
+data:
+  my.cnf: |
+    {{- tpl .Values.mysql.master.config . | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: {{ $component }}
+spec:
+  serviceName: {{ $name }}
+  replicas: {{ .Values.mysql.master.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "nextcloud.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: {{ $component }}
+  template:
+    metadata:
+      labels:
+        {{- include "nextcloud.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: {{ $component }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        - name: fix-data-permissions
+          image: {{ include "nextcloud.image" .Values.mysql.initContainer.image }}
+          imagePullPolicy: {{ .Values.mysql.initContainer.image.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              echo "检查 MySQL 数据目录..."
+              ls -la /var/lib/mysql/
+              if [ -d "/var/lib/mysql/mysql" ]; then
+                echo "数据目录已存在，修正属主..."
+                chown -R 999:999 /var/lib/mysql
+              else
+                echo "数据目录为空，交由 MySQL 初始化"
+              fi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/mysql
+          {{- with .Values.mysql.initContainer.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      containers:
+        - name: mysql
+          image: {{ include "nextcloud.image" .Values.mysql.image }}
+          imagePullPolicy: {{ .Values.mysql.image.pullPolicy }}
+          env:
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ .Values.mysql.auth.secretKeys.rootPassword }}
+            {{- if .Values.mysql.auth.rootHost }}
+            - name: MYSQL_ROOT_HOST
+              value: {{ .Values.mysql.auth.rootHost | quote }}
+            {{- end }}
+            - name: MYSQL_DATABASE
+              value: {{ .Values.mysql.auth.database | quote }}
+            - name: MYSQL_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ .Values.mysql.auth.secretKeys.username }}
+            - name: MYSQL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ .Values.mysql.auth.secretKeys.password }}
+            - name: MYSQL_INITDB_SKIP_TZINFO
+              value: "1"
+            {{- with .Values.mysql.master.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: mysql
+              containerPort: 3306
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/mysql
+            - name: config
+              mountPath: /etc/mysql/conf.d/my.cnf
+              subPath: my.cnf
+          {{- with .Values.mysql.master.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          startupProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - mysqladmin -h 127.0.0.1 -uroot -p"$MYSQL_ROOT_PASSWORD" ping
+            failureThreshold: 30
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - mysqladmin -h 127.0.0.1 -uroot -p"$MYSQL_ROOT_PASSWORD" ping
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - mysql -h 127.0.0.1 -uroot -p"$MYSQL_ROOT_PASSWORD" -e "SELECT 1"
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $name }}-config
+        {{- if not $persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- else if $persistence.existingClaim }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ $persistence.existingClaim }}
+        {{- end }}
+  {{- if and $persistence.enabled (not $persistence.existingClaim) }}
+  # PVC 随 StatefulSet 删除（否则 NFS 上会留下孤儿目录）
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Delete
+    whenScaled: Retain
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          {{- toYaml $persistence.accessModes | nindent 10 }}
+        {{- $storageClass := include "nextcloud.storageClassName" (dict "ctx" . "persistence" $persistence) }}
+        {{- if $storageClass }}
+        storageClassName: {{ $storageClass }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $persistence.size }}
+  {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: {{ $component }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: mysql
+      port: 3306
+      targetPort: mysql
+  selector:
+    {{- include "nextcloud.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: {{ $component }}

@@ -1,0 +1,132 @@
+{{- if .Values.onlyoffice.enabled }}
+{{- $name := include "nextcloud.componentName" (list . "onlyoffice") }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: onlyoffice
+spec:
+  replicas: {{ .Values.onlyoffice.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "nextcloud.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: onlyoffice
+  template:
+    metadata:
+      labels:
+        {{- include "nextcloud.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: onlyoffice
+      annotations:
+        checksum/onlyoffice-config: {{ include (print $.Template.BasePath "/onlyoffice/configmap.yaml") . | sha256sum }}
+    spec:
+      # 持久卷上 Data/logs/db 等目录需要 root 才能 chown
+      securityContext:
+        runAsUser: 0
+        runAsGroup: 0
+      containers:
+        - name: onlyoffice
+          image: {{ include "nextcloud.image" .Values.onlyoffice.image }}
+          imagePullPolicy: {{ .Values.onlyoffice.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 80
+              protocol: TCP
+            - name: https
+              containerPort: 443
+              protocol: TCP
+          env:
+            {{- if .Values.onlyoffice.jwt.enabled }}
+            - name: JWT_ENABLED
+              value: "true"
+            - name: JWT_HEADER
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "nextcloud.componentName" (list . "onlyoffice-config") }}
+                  key: jwt-header
+            - name: JWT_SECRET
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "nextcloud.componentName" (list . "onlyoffice-config") }}
+                  key: jwt-secret
+            {{- else }}
+            - name: JWT_ENABLED
+              value: "false"
+            {{- end }}
+            - name: NODE_ENV
+              value: production
+          {{- with .Values.onlyoffice.probes.startup }}
+          {{- if .enabled }}
+          # OnlyOffice 首次启动要初始化 PostgreSQL/RabbitMQ/Redis，实测需要 2~4 分钟
+          startupProbe:
+            httpGet:
+              path: /healthcheck
+              port: http
+            periodSeconds: {{ .periodSeconds }}
+            timeoutSeconds: {{ .timeoutSeconds }}
+            failureThreshold: {{ .failureThreshold }}
+          {{- end }}
+          {{- end }}
+          {{- if .Values.onlyoffice.probes.enabled }}
+          livenessProbe:
+            httpGet:
+              path: /healthcheck
+              port: http
+            initialDelaySeconds: {{ .Values.onlyoffice.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.onlyoffice.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.onlyoffice.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.onlyoffice.probes.liveness.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: /healthcheck
+              port: http
+            initialDelaySeconds: {{ .Values.onlyoffice.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.onlyoffice.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.onlyoffice.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.onlyoffice.probes.readiness.failureThreshold }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.onlyoffice.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/www/onlyoffice/Data
+            - name: logs
+              mountPath: /var/log/onlyoffice
+            - name: db
+              mountPath: /var/lib/postgresql
+            - name: rabbitmq
+              mountPath: /var/lib/rabbitmq
+            - name: redis
+              mountPath: /var/lib/redis
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ printf "%s-data" $name | trunc 63 | trimSuffix "-" }}
+        - name: logs
+          persistentVolumeClaim:
+            claimName: {{ printf "%s-logs" $name | trunc 63 | trimSuffix "-" }}
+        - name: db
+          persistentVolumeClaim:
+            claimName: {{ printf "%s-db" $name | trunc 63 | trimSuffix "-" }}
+        - name: rabbitmq
+          persistentVolumeClaim:
+            claimName: {{ printf "%s-rabbitmq" $name | trunc 63 | trimSuffix "-" }}
+        - name: redis
+          persistentVolumeClaim:
+            claimName: {{ printf "%s-redis" $name | trunc 63 | trimSuffix "-" }}
+      {{- with .Values.onlyoffice.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.onlyoffice.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.onlyoffice.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

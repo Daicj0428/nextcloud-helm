@@ -1,0 +1,23 @@
+{{- if and .Values.nextcloud.enabled .Values.nextcloud.persistence.enabled (not .Values.nextcloud.persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "nextcloud.pvcName" . }}
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: nextcloud
+  {{- with .Values.nextcloud.persistence.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  accessModes:
+    {{- toYaml .Values.nextcloud.persistence.accessModes | nindent 4 }}
+  {{- $storageClass := include "nextcloud.storageClassName" (dict "ctx" . "persistence" .Values.nextcloud.persistence) }}
+  {{- if $storageClass }}
+  storageClassName: {{ $storageClass }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.nextcloud.persistence.size }}
+{{- end }}

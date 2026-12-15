@@ -1,0 +1,24 @@
+{{- if .Values.redis.enabled }}
+{{- $name := include "nextcloud.componentName" (list . "redis") }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: redis
+type: Opaque
+stringData:
+  redis-password: {{ .Values.redis.auth.password | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-config
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: redis
+data:
+  redis.conf: |
+    {{- tpl .Values.redis.config . | nindent 4 }}
+{{- end }}

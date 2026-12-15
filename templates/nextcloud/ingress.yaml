@@ -1,0 +1,37 @@
+{{- if .Values.nextcloud.ingress.enabled }}
+{{- $name := include "nextcloud.fullname" . }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: nextcloud
+  {{- with .Values.nextcloud.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.nextcloud.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- if and .Values.nextcloud.ingress.tls.enabled .Values.nextcloud.ingress.host }}
+  tls:
+    - hosts:
+        - {{ .Values.nextcloud.ingress.host | quote }}
+      secretName: {{ .Values.nextcloud.ingress.tls.secretName | quote }}
+  {{- end }}
+  rules:
+    - {{- with .Values.nextcloud.ingress.host }}
+      host: {{ . | quote }}
+      {{- end }}
+      http:
+        paths:
+          - path: {{ .Values.nextcloud.ingress.path }}
+            pathType: {{ .Values.nextcloud.ingress.pathType }}
+            backend:
+              service:
+                name: {{ $name }}
+                port:
+                  number: {{ .Values.nextcloud.service.port }}
+{{- end }}

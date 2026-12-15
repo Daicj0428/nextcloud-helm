@@ -1,0 +1,124 @@
+{{- if .Values.redis.enabled }}
+{{- $name := include "nextcloud.componentName" (list . "redis") }}
+{{- $cluster := .Values.redis.cluster }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}-init
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: redis
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ .Values.redis.initJob.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.redis.initJob.activeDeadlineSeconds }}
+  ttlSecondsAfterFinished: {{ .Values.redis.initJob.ttlSecondsAfterFinished }}
+  template:
+    metadata:
+      labels:
+        {{- include "nextcloud.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: redis-init
+    spec:
+      restartPolicy: Never
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: cluster-init
+          image: {{ include "nextcloud.image" .Values.redis.image }}
+          imagePullPolicy: {{ .Values.redis.image.pullPolicy }}
+          env:
+            - name: SVC_NAME
+              value: {{ $name }}
+            - name: NAMESPACE
+              value: {{ .Release.Namespace }}
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $name }}
+                  key: redis-password
+            - name: REPLICAS
+              value: {{ .Values.redis.replicas | quote }}
+            - name: REPLICAS_PER_MASTER
+              value: {{ $cluster.replicasPerMaster | quote }}
+            - name: USE_HOSTNAME_ADDRS
+              value: {{ $cluster.useHostnameAddresses | quote }}
+            - name: WAIT_RETRIES
+              value: {{ .Values.redis.initJob.waitRetries | quote }}
+            - name: WAIT_INTERVAL
+              value: {{ .Values.redis.initJob.waitIntervalSeconds | quote }}
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+
+              log() { echo "[redis-cluster-init] $*"; }
+
+              PASS="$REDIS_PASSWORD"
+              export REDISCLI_AUTH="$PASS"
+
+              addr_for() {
+                host="${SVC_NAME}-$1.${SVC_NAME}.${NAMESPACE}.svc.cluster.local"
+                if [ "${USE_HOSTNAME_ADDRS}" = "true" ]; then
+                  printf '%s:6379' "$host"
+                else
+                  ip=$(nslookup "$host" 2>/dev/null | awk '/^Address: /{a=$2} END{if (a != "") print a}')
+                  if [ -z "$ip" ]; then
+                    return 1
+                  fi
+                  printf '%s:6379' "$ip"
+                fi
+              }
+
+              log "等待 ${REPLICAS} 个 Redis Pod 可连接 (svc=${SVC_NAME}, ns=${NAMESPACE})"
+              i=0
+              while [ "$i" -lt "$REPLICAS" ]; do
+                host="${SVC_NAME}-${i}.${SVC_NAME}.${NAMESPACE}.svc.cluster.local"
+                tries=0
+                while true; do
+                  if redis-cli -h "$host" ping 2>/dev/null | grep -q "PONG"; then
+                    log "  ${host} 已就绪"
+                    break
+                  fi
+                  tries=$((tries + 1))
+                  if [ "$tries" -ge "$WAIT_RETRIES" ]; then
+                    log "错误: 等待 ${host} 超时"
+                    exit 1
+                  fi
+                  sleep "$WAIT_INTERVAL"
+                done
+                i=$((i + 1))
+              done
+
+              first_host="${SVC_NAME}-0.${SVC_NAME}.${NAMESPACE}.svc.cluster.local"
+
+              if redis-cli -h "$first_host" cluster info 2>/dev/null | grep -q "cluster_state:ok"; then
+                log "集群已存在且状态正常，跳过创建"
+                redis-cli -h "$first_host" --cluster check "$(addr_for 0)" || true
+                exit 0
+              fi
+
+              log "收集节点地址"
+              ADDRS=""
+              i=0
+              while [ "$i" -lt "$REPLICAS" ]; do
+                a=$(addr_for "$i") || { log "错误: 无法解析 redis-${i} 地址"; exit 1; }
+                log "  ${i}: ${a}"
+                ADDRS="${ADDRS} ${a}"
+                i=$((i + 1))
+              done
+
+              log "创建集群: 节点 ${REPLICAS} 个, 每主 ${REPLICAS_PER_MASTER} 从"
+              redis-cli --cluster create ${ADDRS} --cluster-replicas "$REPLICAS_PER_MASTER" --cluster-yes
+
+              log "校验集群"
+              redis-cli -h "$first_host" --cluster check "$(addr_for 0)" || true
+              redis-cli -h "$first_host" cluster info | grep -E "cluster_state|cluster_slots_assigned|cluster_known_nodes"
+
+              log "完成"
+{{- end }}

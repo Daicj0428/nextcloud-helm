@@ -1,0 +1,46 @@
+{{- if .Values.onlyoffice.enabled }}
+{{- $name := include "nextcloud.componentName" (list . "onlyoffice") }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: onlyoffice
+spec:
+  type: {{ .Values.onlyoffice.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.onlyoffice.service.httpPort }}
+      targetPort: http
+      protocol: TCP
+    - name: https
+      port: {{ .Values.onlyoffice.service.httpsPort }}
+      targetPort: https
+      protocol: TCP
+  selector:
+    {{- include "nextcloud.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: onlyoffice
+{{- if .Values.onlyoffice.service.nodePort.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ printf "%s-external" $name | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: onlyoffice
+    app.kubernetes.io/role: external
+spec:
+  type: NodePort
+  ports:
+    - name: http
+      port: {{ .Values.onlyoffice.service.httpPort }}
+      targetPort: http
+      nodePort: {{ .Values.onlyoffice.service.nodePort.port }}
+      protocol: TCP
+  selector:
+    {{- include "nextcloud.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: onlyoffice
+{{- end }}
+{{- end }}
