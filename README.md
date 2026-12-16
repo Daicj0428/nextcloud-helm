@@ -163,10 +163,10 @@ helm upgrade nextcloud ./nextcloud-helm -n nextcloud \
 | `mysql.master.persistence.size` | `10Gi` | |
 | `mysql.slave.persistence.size` | `10Gi` | |
 | `redis.enabled` | `true` | |
-| `redis.image` | `docker.io/library/redis:6.2-alpine` | Redis 6.2 集群模式 |
+| `redis.image` | `docker.io/library/redis:7-alpine` | Redis 7 集群模式（支持主机名寻址） |
 | `redis.replicas` | `6` | 节点总数，须为 `replicasPerMaster + 1` 的整数倍 |
 | `redis.cluster.replicasPerMaster` | `1` | 每主节点从节点数（6 节点 = 3 主 3 从） |
-| `redis.cluster.useHostnameAddresses` | `false` | 用 Pod 主机名建集群需 Redis 7.0+；6.2 只能按 Pod IP |
+| `redis.cluster.useHostnameAddresses` | `true` | 用 Pod 主机名建集群（需 Redis 7.0+），Pod 重建换 IP 不影响集群 |
 | `redis.auth.password` | `CHANGE_ME_REDIS_PASSWORD` | |
 | `redis.persistence.size` | `1Gi` | |
 | `nextcloud.image.repository` / `.tag` | `docker.io/library/nextcloud` / `31-apache` | |
@@ -209,7 +209,7 @@ kubectl -n nextcloud exec deploy/nextcloud -- php -r '
 ## Redis Cluster 说明
 
 - 默认 6 个 Pod（StatefulSet，每 Pod 一个独立 RWO PVC），`redis-cluster-init` hook Job 等待全部节点可连接后执行 `redis-cli --cluster create`；集群已存在（`cluster_state:ok`）时直接跳过，`helm upgrade` 安全。
-- 默认镜像 Redis 6.2：`useHostnameAddresses=false` 时按 Pod IP 建集群，Pod 重建换 IP 后节点表可能失效，需要重新初始化（可删除集群数据后重跑 hook，或升级到 Redis 7+ 并设 `redis.cluster.useHostnameAddresses=true` 使用主机名寻址）。
+- 默认 Redis 7 且 `useHostnameAddresses=true`，集群内用 Pod 主机名寻址，Pod 重建换 IP 后集群可自动恢复。若自行改回 Redis 6.2 或 `useHostnameAddresses=false`，则按 Pod IP 建集群，Pod 重建换 IP 后节点表会失效，需要清空集群数据后重跑 init hook 重建集群。
 - 密码通过容器参数注入 `requirepass` / `masterauth`，配置写在 ConfigMap，不落在数据卷上。
 
 ## MySQL 主从复制说明
@@ -260,6 +260,7 @@ helm uninstall nextcloud -n nextcloud
 | OnlyOffice 连接器未配置 | Nextcloud 官方镜像不含 onlyoffice 应用：cluster-config Job 会尝试自动安装；若失败可在应用商店手动安装后执行 `helm upgrade` 重跑 Job |
 | hook Job 失败 | `kubectl -n nextcloud logs job/<name>`；`mysql.replication.enabled=false` 可临时跳过主从配置 |
 | `helm test` 失败 | `kubectl -n nextcloud logs nextcloud-test-connection`，确认 Service/Pod 就绪且 cluster-config Job 已把 Service FQDN 写入 trusted_domains |
+| 集群重启/Pod 重建后 Redis `cluster_state:fail` | Redis 6.2 按 Pod IP 建集群，Pod IP 变化后节点表失效；使用默认 Redis 7 + `useHostnameAddresses=true` 按 Pod 主机名寻址可自动恢复。旧 6.2 集群需清空各节点：`redis-cli -a <pass> flushall; redis-cli -a <pass> cluster reset hard`，升级到 Redis 7 后重跑 hook；重置只清缓存，不影响 Nextcloud 文件 |
 
 ## 本地验证
 

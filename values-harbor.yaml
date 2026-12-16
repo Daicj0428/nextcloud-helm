@@ -30,7 +30,9 @@ mysql:
 redis:
   image:
     repository: harbor.example.com/nextcloud/redis
-    tag: 6.2-alpine
+    tag: 7-alpine
+  cluster:
+    useHostnameAddresses: true
 
 nextcloud:
   image:

@@ -256,18 +256,18 @@ mysql:
 redis:
   enabled: true
   image:
-    # redis 6.2+ 支持 cluster-enabled；用 Pod 主机名寻址需要 7.0+
+    # Redis 7+ 才支持用 Pod 主机名寻址集群
     repository: docker.io/library/redis
-    tag: 6.2-alpine
+    tag: 7-alpine
     pullPolicy: IfNotPresent
   # 节点总数，必须是 (replicasPerMaster + 1) 的整数倍；6 且 replicasPerMaster=1 => 3 主 3 从
   replicas: 6
   cluster:
     # 每个主节点配几个从节点
     replicasPerMaster: 1
-    # Redis 7.0+ 支持：集群内用 Pod 主机名寻址，Pod 重建换 IP 也不会散
-    # 6.2 只能按 Pod IP 建集群，Pod 重建后需要重新初始化（见 README）
-    useHostnameAddresses: false
+    # 集群内用 Pod 主机名寻址，Pod 重建换 IP 也不会散（需 Redis 7+）
+    # 设为 false 时按 Pod IP 建集群，Pod 重建后需重新初始化集群（见 README）
+    useHostnameAddresses: true
   auth:
     # 通过命令行参数注入，不写进 ConfigMap
     password: CHANGE_ME_REDIS_PASSWORD
