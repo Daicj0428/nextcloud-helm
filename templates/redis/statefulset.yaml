@@ -60,7 +60,8 @@ spec:
             - --masterauth
             - $(REDIS_PASSWORD)
             {{- if $cluster.useHostnameAddresses }}
-            # Redis 7+：集群内用 Pod 主机名寻址，Pod 重建换了 IP 也不影响集群
+            # Redis 7+：客户端按 Pod 主机名寻址（集群总线仍用 nodes.conf 里的 IP，
+            # 整套集群同时重启后由 autoheal CronJob 用当前 Pod IP 重新 meet）
             - --cluster-preferred-endpoint-type
             - hostname
             - --cluster-announce-hostname

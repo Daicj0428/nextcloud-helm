@@ -8,7 +8,7 @@
 | --- | --- |
 | Nextcloud | Apache + PHP 镜像；数据放在 RWX PVC 的 `html / data / config` 三个子目录；支持自动安装，安装完成后由 hook Job 用 `occ` 写入 Redis Cluster、memcache 等配置，并尝试配置 OnlyOffice 连接器 |
 | MySQL 5.7 一主一从 | 原生复制；主从建立由 Helm hook Job 自动完成，可重复执行（幂等） |
-| Redis Cluster | 默认 6 节点 = 3 主 3 从；init hook Job 自动组建集群 |
+| Redis Cluster | 默认 6 节点 = 3 主 3 从；init hook Job 自动组建集群；autoheal CronJob 在节点/Pod 重启导致 IP 变化后自动执行 `cluster meet` 修复 |
 | OnlyOffice Document Server | 单副本，5 个独立 PVC（data / logs / db / rabbitmq / redis），JWT 签名；浏览器直连的 NodePort 服务 |
 | NFS Subdir External Provisioner + StorageClass | 可选，默认关闭；集群没有可用 SC 时可开启由 chart 创建 |
 | ResourceQuota / LimitRange | 可选，默认开启 |
@@ -166,7 +166,9 @@ helm upgrade nextcloud ./nextcloud-helm -n nextcloud \
 | `redis.image` | `docker.io/library/redis:7-alpine` | Redis 7 集群模式（支持主机名寻址） |
 | `redis.replicas` | `6` | 节点总数，须为 `replicasPerMaster + 1` 的整数倍 |
 | `redis.cluster.replicasPerMaster` | `1` | 每主节点从节点数（6 节点 = 3 主 3 从） |
-| `redis.cluster.useHostnameAddresses` | `true` | 用 Pod 主机名建集群（需 Redis 7.0+），Pod 重建换 IP 不影响集群 |
+| `redis.cluster.useHostnameAddresses` | `true` | 用 Pod 主机名建集群（需 Redis 7.0+）；影响客户端端点，全集群重启后仍需 autoheal 修复节点间 bus 地址 |
+| `redis.cluster.autoHeal.enabled` | `true` | 启用 Redis 自动修复 CronJob（检测 IP 变化导致的 `CLUSTERDOWN`） |
+| `redis.cluster.autoHeal.schedule` | `*/1 * * * *` | autoheal CronJob 执行周期（分钟级） |
 | `redis.auth.password` | `CHANGE_ME_REDIS_PASSWORD` | |
 | `redis.persistence.size` | `1Gi` | |
 | `nextcloud.image.repository` / `.tag` | `docker.io/library/nextcloud` / `31-apache` | |
@@ -209,8 +211,43 @@ kubectl -n nextcloud exec deploy/nextcloud -- php -r '
 ## Redis Cluster 说明
 
 - 默认 6 个 Pod（StatefulSet，每 Pod 一个独立 RWO PVC），`redis-cluster-init` hook Job 等待全部节点可连接后执行 `redis-cli --cluster create`；集群已存在（`cluster_state:ok`）时直接跳过，`helm upgrade` 安全。
-- 默认 Redis 7 且 `useHostnameAddresses=true`，集群内用 Pod 主机名寻址，Pod 重建换 IP 后集群可自动恢复。若自行改回 Redis 6.2 或 `useHostnameAddresses=false`，则按 Pod IP 建集群，Pod 重建换 IP 后节点表会失效，需要清空集群数据后重跑 init hook 重建集群。
+- 默认 Redis 7 且 `useHostnameAddresses=true`，集群内用 Pod 主机名寻址；但要注意 `cluster-preferred-endpoint-type hostname` 只影响**客户端可见端点**（`CLUSTER SLOTS` / 重定向地址），节点之间的集群总线仍很可能使用持久化在 `/data/nodes.conf` 中的 Pod IP。**单个 Pod 重建**可通过 gossip 自愈；**全集群/全节点重启导致所有 Pod IP 变化**时，各节点仍可能保留旧 IP，出现 `cluster_state:fail` / `CLUSTERDOWN`。因此本 Chart 还提供 autoheal CronJob（见下文）。
 - 密码通过容器参数注入 `requirepass` / `masterauth`，配置写在 ConfigMap，不落在数据卷上。
+
+### Redis 节点 IP 变化后的自动修复（autoheal）
+
+K8s 节点意外重启或全集群重启后，Deployment/Pod 会被重建，每个 Redis Pod 拿到新的 IP，但 PVC 中 `/data/nodes.conf` 仍保存旧 IP；Redis 节点的集群总线（cluster bus）连接不到旧地址，`cluster_state` 变为 `fail`，Nextcloud 访问 Redis 缓存/文件锁时报 `CLUSTERDOWN`。
+
+默认启用 `nextcloud-redis-autoheal` CronJob：
+
+- **ConfigMap**：`nextcloud-redis-autoheal`，内含 `heal.sh`；
+- **CronJob**：`nextcloud-redis-autoheal`，默认 `*/1 * * * *`（每分钟）、`concurrencyPolicy: Forbid`、`backoffLimit: 0`、`activeDeadlineSeconds: 60`、`ttlSecondsAfterFinished: 300`；
+- **逻辑**：
+  1. 用 headless Service DNS 解析 `nextcloud-redis-0..5.nextcloud-redis.nextcloud.svc.cluster.local` 当前 IP（不依赖 K8s API、不需要额外 RBAC）；
+  2. 逐个节点检查 `cluster_info`；任意节点 `cluster_state:ok` 直接退出；
+  3. 仅在 `cluster_slots_assigned=16384` 且 `cluster_known_nodes>1`（既有集群）时，从第一个可达节点对其余当前 Pod IP 执行 `cluster meet <ip> 6379`；
+  4. 全新安装（`slots=0`）不会处理，避免与 `redis-init` hook 冲突；
+  5. 脚本通过 `REDISCLI_AUTH="${REDIS_PASSWORD}"` 使用同一 Secret 中的 Redis 密码认证；
+  6. 执行完成后 3 秒复查状态并输出日志。
+- **超时重试**：节点刚重启时若 Redis Pod 尚未就绪，本次 CronJob 可能在 60 秒后超时（`DeadlineExceeded`），下一分钟会自动重试，属于正常现象。
+- **手工兜底**（若超过 1–2 分钟仍未恢复）：
+
+```bash
+kubectl -n nextcloud get pods -l app.kubernetes.io/component=redis -o wide
+PASS=$(kubectl -n nextcloud get secret nextcloud-redis -o jsonpath='{.data.redis-password}' | base64 -d)
+
+# 在任意 redis Pod 内，对其余 Pod 当前 IP 逐个执行：
+kubectl -n nextcloud exec -i nextcloud-redis-0 -- \
+  env REDISCLI_AUTH="$PASS" redis-cli cluster meet <other-pod-ip> 6379
+
+# 查看状态：
+kubectl -n nextcloud exec nextcloud-redis-0 -- \
+  env REDISCLI_AUTH="$PASS" redis-cli cluster info
+```
+
+> 注意：`cluster meet` 只接受 IP（传主机名会报 `ERR Invalid node address specified`），所以 autoheal 才需要先从 DNS 解析出当前 Pod IP。该修复只重建节点间的集群关系，不会清空 Redis 数据。
+
+- 若自行改回 Redis 6.2 或 `useHostnameAddresses=false`，按 Pod IP 建集群，Pod 重建换 IP 后节点表会失效，需要清空集群数据后重跑 init hook 重建集群（升级/重启前请先确认 `redis.cluster.autoHeal.enabled` 为 `true`）。
 
 ## MySQL 主从复制说明
 
@@ -260,7 +297,7 @@ helm uninstall nextcloud -n nextcloud
 | OnlyOffice 连接器未配置 | Nextcloud 官方镜像不含 onlyoffice 应用：cluster-config Job 会尝试自动安装；若失败可在应用商店手动安装后执行 `helm upgrade` 重跑 Job |
 | hook Job 失败 | `kubectl -n nextcloud logs job/<name>`；`mysql.replication.enabled=false` 可临时跳过主从配置 |
 | `helm test` 失败 | `kubectl -n nextcloud logs nextcloud-test-connection`，确认 Service/Pod 就绪且 cluster-config Job 已把 Service FQDN 写入 trusted_domains |
-| 集群重启/Pod 重建后 Redis `cluster_state:fail` | Redis 6.2 按 Pod IP 建集群，Pod IP 变化后节点表失效；使用默认 Redis 7 + `useHostnameAddresses=true` 按 Pod 主机名寻址可自动恢复。旧 6.2 集群需清空各节点：`redis-cli -a <pass> flushall; redis-cli -a <pass> cluster reset hard`，升级到 Redis 7 后重跑 hook；重置只清缓存，不影响 Nextcloud 文件 |
+| 集群重启/Pod 重建后 Redis `cluster_state:fail` | 先看 `kubectl -n nextcloud get jobs -l app.kubernetes.io/component=redis-autoheal` 与最新 Job 日志；默认每 1 分钟由 autoheal CronJob 自动对当前 Pod IP 执行 `cluster meet`（需 `redis.cluster.autoHeal.enabled=true`）。若超过 1–2 分钟仍失败，按上文“Redis 节点 IP 变化后的自动修复（autoheal）”手工兜底执行 `cluster meet <其他 Pod 当前 IP> 6379`。仅在全新建集群或脚本不适用时才考虑 `cluster reset hard` + 重跑 init hook（会清空 Redis 缓存/锁数据，不影响 Nextcloud 文件与 MySQL） |
 
 ## 本地验证
 

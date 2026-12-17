@@ -1,0 +1,122 @@
+{{- if and .Values.redis.enabled .Values.redis.cluster.autoHeal.enabled }}
+{{- $name := include "nextcloud.componentName" (list . "redis") }}
+{{- $cluster := .Values.redis.cluster }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-autoheal
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: redis
+data:
+  heal.sh: |
+    #!/bin/sh
+    set -u
+    log() { echo "[redis-autoheal] $(date '+%Y-%m-%d %H:%M:%S') $*"; }
+    export REDISCLI_AUTH="${REDIS_PASSWORD}"
+
+    addrs=""
+    i=0
+    while [ "$i" -lt "$REPLICAS" ]; do
+      host="${SVC_NAME}-${i}.${SVC_NAME}.${NAMESPACE}.svc.cluster.local"
+      ip=$(nslookup "$host" 2>/dev/null | awk '/^Address: /{a=$2} END{if (a != "") print a}')
+      if [ -z "$ip" ]; then
+        log "DNS not ready: $host, skip this round"
+        exit 0
+      fi
+      addrs="$addrs $ip"
+      i=$((i + 1))
+    done
+
+    for ip in $addrs; do
+      info=$(redis-cli -h "$ip" -p 6379 cluster info 2>/dev/null | tr -d '\r') || continue
+      [ -n "$info" ] || continue
+      state=$(printf '%s\n' "$info" | awk -F: '/^cluster_state:/{print $2}')
+      slots=$(printf '%s\n' "$info" | awk -F: '/^cluster_slots_assigned:/{print $2}')
+      known=$(printf '%s\n' "$info" | awk -F: '/^cluster_known_nodes:/{print $2}')
+      [ "$state" = "ok" ] && exit 0
+      # Only repair an existing cluster whose nodes.conf still has stale pod IPs.
+      # Never touch a fresh install (slots=0) that the init Job is about to create.
+      if [ "$slots" = "16384" ] && [ "${known:-0}" -gt 1 ]; then
+        log "repairing via node $ip (state=$state, known_nodes=$known)"
+        for peer in $addrs; do
+          [ "$peer" = "$ip" ] && continue
+          if redis-cli -h "$ip" -p 6379 cluster meet "$peer" 6379 >/dev/null 2>&1; then
+            log "  cluster meet $peer 6379 sent"
+          else
+            log "  cluster meet $peer 6379 failed"
+          fi
+        done
+        sleep 3
+        st2=$(redis-cli -h "$ip" -p 6379 cluster info 2>/dev/null | tr -d '\r' | awk -F: '/^cluster_state:/{print $2}')
+        log "after repair state=$st2"
+        exit 0
+      fi
+    done
+    log "no reachable redis node or cluster not in repairable state, wait for next round"
+    exit 0
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}-autoheal
+  labels:
+    {{- include "nextcloud.labels" . | nindent 4 }}
+    app.kubernetes.io/component: redis
+spec:
+  schedule: {{ $cluster.autoHeal.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 60
+      ttlSecondsAfterFinished: 300
+      template:
+        metadata:
+          labels:
+            {{- include "nextcloud.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: redis-autoheal
+        spec:
+          restartPolicy: Never
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          containers:
+            - name: heal
+              image: {{ include "nextcloud.image" .Values.redis.image }}
+              imagePullPolicy: {{ .Values.redis.image.pullPolicy }}
+              env:
+                - name: SVC_NAME
+                  value: {{ $name }}
+                - name: NAMESPACE
+                  value: {{ .Release.Namespace }}
+                - name: REPLICAS
+                  value: {{ .Values.redis.replicas | quote }}
+                - name: REDIS_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $name }}
+                      key: redis-password
+              command:
+                - sh
+                - /scripts/heal.sh
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  cpu: 100m
+                  memory: 64Mi
+          volumes:
+            - name: scripts
+              configMap:
+                name: {{ $name }}-autoheal
+                defaultMode: 0755
+{{- end }}

@@ -265,9 +265,15 @@ redis:
   cluster:
     # 每个主节点配几个从节点
     replicasPerMaster: 1
-    # 集群内用 Pod 主机名寻址，Pod 重建换 IP 也不会散（需 Redis 7+）
+    # 集群内用 Pod 主机名寻址（需 Redis 7+），影响客户端寻址
+    # 注意：集群总线仍按 nodes.conf 中的 Pod IP 连接，整套集群同时重启后需重新 meet
     # 设为 false 时按 Pod IP 建集群，Pod 重建后需重新初始化集群（见 README）
     useHostnameAddresses: true
+    # 自动修复：CronJob 定期检查，cluster_state!=ok 且已有完整 slot 分配时，
+    # 用 headless Service 解析到的当前 Pod IP 发起 CLUSTER MEET
+    autoHeal:
+      enabled: true
+      schedule: "*/1 * * * *"
   auth:
     # 通过命令行参数注入，不写进 ConfigMap
     password: CHANGE_ME_REDIS_PASSWORD
